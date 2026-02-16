@@ -10,15 +10,15 @@ Routes:
 from __future__ import annotations
 
 import asyncio
+import contextlib
 import json
 import logging
 import queue
 import threading
 import time
 import warnings
-from typing import Any
+from typing import Any, AsyncIterator
 
-import numpy as np
 from starlette.applications import Starlette
 from starlette.requests import Request
 from starlette.responses import JSONResponse
@@ -28,43 +28,6 @@ from starlette.websockets import WebSocket, WebSocketDisconnect
 from ._serialize import decode, encode
 
 logger = logging.getLogger("pymmcore_proxy.server")
-
-# Signals to forward from core.events
-_CORE_SIGNALS = [
-    "propertiesChanged",
-    "propertyChanged",
-    "channelGroupChanged",
-    "configGroupChanged",
-    "systemConfigurationLoaded",
-    "pixelSizeChanged",
-    "pixelSizeAffineChanged",
-    "stagePositionChanged",
-    "XYStagePositionChanged",
-    "exposureChanged",
-    "SLMExposureChanged",
-    "configSet",
-    "imageSnapped",
-    "mdaEngineRegistered",
-    "continuousSequenceAcquisitionStarting",
-    "continuousSequenceAcquisitionStarted",
-    "sequenceAcquisitionStarting",
-    "sequenceAcquisitionStarted",
-    "sequenceAcquisitionStopped",
-    "autoShutterSet",
-    "configGroupDeleted",
-    "configDeleted",
-    "configDefined",
-    "roiSet",
-]
-
-# Signals to forward from core.mda.events
-_MDA_SIGNALS = [
-    "frameReady",
-    "sequenceStarted",
-    "sequenceFinished",
-    "sequenceCanceled",
-    "sequencePauseToggled",
-]
 
 
 class _WSEventIterator:
@@ -114,13 +77,15 @@ class ProxyServer:
                 WebSocketRoute("/signals", self._handle_signals),
                 WebSocketRoute("/mda/stream", self._handle_mda_stream),
             ],
-            on_startup=[self._on_startup],
+            lifespan=self._lifespan,
         )
 
-    def _on_startup(self):
+    @contextlib.asynccontextmanager
+    async def _lifespan(self, app: Starlette) -> AsyncIterator[None]:
         self._loop = asyncio.get_event_loop()
         self._connect_signal_forwarding()
         self._install_warning_hook()
+        yield
 
     def _install_warning_hook(self):
         """Hook warnings.showwarning to broadcast warnings to WS clients.
@@ -147,19 +112,18 @@ class ProxyServer:
         """Connect to core signals and forward them over WebSocket."""
         events = getattr(self.core, "events", None)
         if events:
-            for name in _CORE_SIGNALS:
-                sig = getattr(events, name, None)
-                if sig is not None:
-                    sig.connect(self._make_signal_handler("events", name))
+            for name, attr in vars(events).items():
+                if hasattr(attr, "connect") and hasattr(attr, "disconnect"):
+                    attr.connect(self._make_signal_handler("events", name))
 
         mda = getattr(self.core, "mda", None)
         if mda:
             mda_events = getattr(mda, "events", None)
             if mda_events:
-                for name in _MDA_SIGNALS:
-                    sig = getattr(mda_events, name, None)
-                    if sig is not None:
-                        sig.connect(self._make_signal_handler("mda.events", name))
+                for name, attr in vars(mda_events).items():
+                    if hasattr(attr, "connect") and hasattr(attr, "disconnect"):
+                        attr.connect(self._make_signal_handler("mda.events", name))
+
 
     def _make_signal_handler(self, group: str, name: str):
         def handler(*args):
